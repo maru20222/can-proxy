@@ -216,6 +216,14 @@ try {
         Write-Host ("Found Teensy on " + $port) -ForegroundColor Green
     }
 
+    # RTC 対応ファームでは、モニターがポートを開く前に PC の UTC 時刻を設定する。
+    if ($PioEnv -in @('teensy41', 'cantest')) {
+        & (Join-Path $PSScriptRoot 'sync_rtc.ps1') -Port $port | ForEach-Object {
+            Write-Host $_
+            $sw.WriteLine($_)
+        }
+    }
+
     # プラットフォーム固有の python (PlatformIOの仮想環境内) またはシステムの python を探す
     $pyCmd = "python"
     $candidatePy = Join-Path $env:USERPROFILE '.platformio\penv\Scripts\python.exe'

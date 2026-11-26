@@ -14,6 +14,7 @@
  */
 #include <Arduino.h>
 #include <FlexCAN_T4.h>
+#include <time.h>
 
 // ----------------------------------------------------------------------------
 // テストモード
@@ -190,6 +191,26 @@ static uint32_t  g_passthroughUntil = 0;
 
 static uint32_t g_ledOffAt = 0;
 static bool     g_ledOn    = false;
+
+// ----------------------------------------------------------------------------
+// 表示確認スイープ（w コマンド）
+//   R-VIT が RAW をどう換算して表示するかを動画のコマ送りで確認するためのテストモード。
+//   PROXY モードの代理応答のうち下記 DID だけを、実値の代わりに SWEEP_STEP_MS 毎に切り替える。
+//     1102 (車速)   : 00 → FF を 3 周
+//     1225 (A/F)    : 0000 → 02FF
+//     111F (油温)   : 00 → FF を 3 周
+//   3 項目とも同じステップ番号 (0..0x2FF) から作るので 768 ステップ = 384 秒で 1 セット、以後繰り返す。
+//   1225 の上限が足りなければ SWEEP_STEPS を増やす（1102 / 111F は下位 8bit なので周回数が増えるだけ）。
+//   ステップ終了毎に、そのステップで R-VIT に実際に返した回数をシリアルに出す（0 回 = 表示されていない値）。
+// ----------------------------------------------------------------------------
+static constexpr uint32_t SWEEP_STEP_MS = 500;
+static constexpr uint16_t SWEEP_STEPS   = 0x300;
+
+struct SweepTarget { uint16_t did; uint32_t hits; };
+static SweepTarget g_sweepTargets[] = { {0x1102}, {0x1225}, {0x111F} };
+static bool     g_sweep          = false;
+static uint32_t g_sweepStartMs   = 0;
+static uint32_t g_sweepLastIndex = 0;  // 開始からの通算ステップ（セット数 = index / SWEEP_STEPS）
 
 static uint32_t g_rateWindowStart = 0, g_rateWindowCount = 0, g_rvitReqPerSec = 0;
 static uint32_t g_unknownWindowStart = 0, g_unknownWindowCount = 0;
@@ -536,9 +557,77 @@ static void servicePolling(uint32_t now) {
 }
 
 // ============================================================================
+// 表示確認スイープ
+// ============================================================================
+static inline uint32_t sweepIndex(uint32_t now) { return (now - g_sweepStartMs) / SWEEP_STEP_MS; }
+static inline uint16_t sweepStep(uint32_t index) { return (uint16_t)(index % SWEEP_STEPS); }
+
+// スイープ対象なら応答値を差し替えて true（e.value 自体は書き換えない）
+static bool sweepOverride(const DidEntry &e, uint32_t now, uint8_t *out) {
+  if (!g_sweep) return false;
+  for (auto &t : g_sweepTargets) {
+    if (t.did != e.did) continue;
+    const uint16_t s = sweepStep(sweepIndex(now));
+    if (e.len == 1) {
+      out[0] = (uint8_t)(s & 0xFF);
+    } else {
+      out[0] = (uint8_t)(s >> 8);
+      out[1] = (uint8_t)(s & 0xFF);
+    }
+    t.hits++;
+    return true;
+  }
+  return false;
+}
+
+static void printSweepStep(uint32_t index, uint32_t now) {
+  const uint16_t s = sweepStep(index);
+  const uint8_t  b = (uint8_t)(s & 0xFF);
+  Serial.printf("%10lu SWEEP set=%lu step=%3u/%u  1102=%02X(%3u)  1225=%04X(%3u)  111F=%02X(%3u)  sent:",
+                (unsigned long)now, (unsigned long)(index / SWEEP_STEPS + 1), s, SWEEP_STEPS - 1,
+                b, b, s, s, b, b);
+  for (auto &t : g_sweepTargets) {
+    Serial.printf(" %04X=%lu", t.did, (unsigned long)t.hits);
+    t.hits = 0;
+  }
+  Serial.println();
+}
+
+// ステップが切り替わったら、終わったステップの値と応答回数を出す
+static void serviceSweep(uint32_t now) {
+  if (!g_sweep) return;
+  const uint32_t index = sweepIndex(now);
+  while (g_sweepLastIndex < index) {
+    printSweepStep(g_sweepLastIndex, now);
+    g_sweepLastIndex++;
+  }
+}
+
+static void setSweep(bool on) {
+  const uint32_t now = millis();
+  if (!on && g_sweep) serviceSweep(now);
+  g_sweep          = on;
+  g_sweepStartMs   = now;
+  g_sweepLastIndex = 0;
+  for (auto &t : g_sweepTargets) t.hits = 0;
+  if (on) {
+    Serial.printf("sweep=ON  step=%lums x %u steps (%lus/set)  1102:00-FF x%u  1225:0000-%04X  111F:00-FF x%u\n",
+                  (unsigned long)SWEEP_STEP_MS, SWEEP_STEPS,
+                  (unsigned long)(SWEEP_STEP_MS * SWEEP_STEPS / 1000),
+                  SWEEP_STEPS / 0x100, SWEEP_STEPS - 1, SWEEP_STEPS / 0x100);
+    if (g_mode != Mode::Proxy) Serial.println(" !! BRIDGE モード中は効かない（p で PROXY に戻す）");
+  } else {
+    Serial.println("sweep=OFF (実値に戻す)");
+  }
+}
+
+// ============================================================================
 // R-VIT への代理応答
 // ============================================================================
 static void sendProxyResponse(DidEntry &e) {
+  uint8_t v[2] = { e.value[0], e.value[1] };
+  sweepOverride(e, millis(), v);
+
   CAN_message_t r;
   r.id     = ID_ECM_RES;
   r.len    = 8;
@@ -546,7 +635,7 @@ static void sendProxyResponse(DidEntry &e) {
   r.buf[1] = SID_READ_DID_POS;
   r.buf[2] = (uint8_t)(e.did >> 8);
   r.buf[3] = (uint8_t)(e.did & 0xFF);
-  for (uint8_t i = 0; i < 4; i++) r.buf[4 + i] = (i < e.len) ? e.value[i] : PAD_BYTE;
+  for (uint8_t i = 0; i < 4; i++) r.buf[4 + i] = (i < e.len) ? v[i] : PAD_BYTE;
   sendRvit(r);
   e.proxyCount++;
   g_stats.proxyRes++;
@@ -647,6 +736,70 @@ static void onRvitFrame(const CAN_message_t &m) {
 static const char *modeName(Mode m) { return m == Mode::Proxy ? "PROXY" : "BRIDGE"; }
 static const char *onOff(bool b) { return b ? "ON" : "OFF"; }
 
+// RTC は UTC の UNIX 秒で保持。表示だけ JST にする（通常 / cantest 共通）。
+static constexpr uint32_t RTC_PRINT_MS = 60000;
+static uint32_t g_lastRtcPrintMs = 0;
+static bool g_rtcReceiving = false;
+static bool g_rtcBadInput = false;
+static uint64_t g_rtcInput = 0;
+static uint8_t g_rtcDigits = 0;
+static uint32_t g_rtcLastByteMs = 0;
+
+static void printRtc() {
+  const uint32_t utc = Teensy3Clock.get();
+  const time_t jst = (time_t)utc + 9 * 3600;
+  struct tm calendar;
+  gmtime_r(&jst, &calendar);
+  Serial.printf("RTC unix=%lu JST=%04d-%02d-%02d %02d:%02d:%02d\n",
+                (unsigned long)utc, calendar.tm_year + 1900, calendar.tm_mon + 1,
+                calendar.tm_mday, calendar.tm_hour, calendar.tm_min, calendar.tm_sec);
+}
+
+// T<UNIX秒>\n を非ブロッキングで受信。受信中の文字は既存コマンドに渡さない。
+static bool handleRtcChar(char c) {
+  if (!g_rtcReceiving) {
+    if (c == 't') { printRtc(); return true; }
+    if (c != 'T') return false;
+    g_rtcReceiving = true;
+    g_rtcBadInput = false;
+    g_rtcInput = 0;
+    g_rtcDigits = 0;
+    g_rtcLastByteMs = millis();
+    return true;
+  }
+  g_rtcLastByteMs = millis();
+  if (c == '\n' || c == '\r') {
+    g_rtcReceiving = false;
+    // 2020-01-01 .. 2099-12-31 UTC。桁数・範囲の不正入力は RTC を変更しない。
+    if (g_rtcBadInput || g_rtcDigits != 10 ||
+        g_rtcInput < 1577836800ULL || g_rtcInput > 4102444799ULL) {
+      Serial.println("RTC ERROR: use T<10-digit UTC Unix seconds> followed by newline");
+    } else {
+      Teensy3Clock.set((uint32_t)g_rtcInput);
+      Serial.printf("RTC SYNC OK unix=%lu\n", (unsigned long)g_rtcInput);
+      printRtc();
+      g_lastRtcPrintMs = millis();
+    }
+  } else if (c >= '0' && c <= '9' && g_rtcDigits < 10 && !g_rtcBadInput) {
+    g_rtcInput = g_rtcInput * 10 + (c - '0');
+    ++g_rtcDigits;
+  } else {
+    g_rtcBadInput = true;
+  }
+  return true;
+}
+
+static void serviceRtc(uint32_t now) {
+  if (g_rtcReceiving && (!Serial || now - g_rtcLastByteMs >= 2000)) {
+    g_rtcReceiving = false;
+    if (Serial) Serial.println("RTC ERROR: receive timeout");
+  }
+  if (now - g_lastRtcPrintMs >= RTC_PRINT_MS) {
+    g_lastRtcPrintMs = now;
+    if (Serial) printRtc();
+  }
+}
+
 static void printHelp() {
   Serial.println();
   Serial.println("---- can-proxy commands ----");
@@ -663,7 +816,10 @@ static void printHelp() {
   Serial.println(" D      : vehicle broadcast latest frame dump (now)");
   Serial.println(" c      : verify calc vs ECM ON/OFF (PROXY: 111E を 500ms で ECM に問合せ / BRIDGE: R-VIT 応答を盗み見)");
   Serial.println(" x      : relay ON/OFF (OFF = R-VIT を車両に直結 = 物理スルー)");
+  Serial.println(" w      : display sweep ON/OFF (1102/111F: 00-FF x3, 1225: 0000-02FF を 0.5s 毎に応答, PROXY)");
   Serial.println(" r      : reset counters");
+  Serial.println(" t      : RTC time (JST + UTC Unix seconds)");
+  Serial.println(" T<UTC Unix seconds><Enter> : set RTC from PC");
   Serial.println();
 }
 
@@ -686,6 +842,11 @@ static void printStatus() {
                 modeName(g_mode), g_relayOn ? "ON(Teensy)" : "OFF(thru)",
                 onOff(g_pollEnabled), onOff(g_passUnknown),
                 onOff(g_forwardBcast), onOff(g_verify), onOff(g_verbose));
+  if (g_sweep) {
+    const uint32_t idx = sweepIndex(now);
+    Serial.printf("SWEEP ON: set=%lu step=%u/%u (1102/1225/111F は実値ではなくスイープ値を応答中)\n",
+                  (unsigned long)(idx / SWEEP_STEPS + 1), sweepStep(idx), SWEEP_STEPS - 1);
+  }
   Serial.printf("CAR : rx=%lu tx=%lu txFail=%lu\n",
                 (unsigned long)g_stats.carRx, (unsigned long)g_stats.carTx, (unsigned long)g_stats.carTxFail);
   Serial.printf("RVIT: rx=%lu tx=%lu txFail=%lu  rx/s=%lu\n",
@@ -737,6 +898,7 @@ static void setRelay(bool on) {
 static void handleSerial() {
   while (Serial.available()) {
     const char c = (char)Serial.read();
+    if (handleRtcChar(c)) continue;
     switch (c) {
       case 'h': case '?': printHelp(); break;
       case 's': printStatus(); break;
@@ -755,6 +917,7 @@ static void handleSerial() {
       case 'x': setRelay(!g_relayOn);
                 Serial.printf("relay=%s\n", g_relayOn ? "ON (R-VIT <-> Teensy)" : "OFF (R-VIT <-> vehicle direct)");
                 break;
+      case 'w': setSweep(!g_sweep); break;
       case 'r': {
         g_stats = {};
         for (auto &e : g_dids) {
@@ -875,6 +1038,7 @@ static void printBanner() {
                 (unsigned long)millis(), modeName(g_mode), g_usbReattachCount);
   if (g_wdtReset) Serial.println(" !! 前回はウォッチドッグでリセットされた（loop() が停止していた）");
   if (CrashReport) Serial.print(CrashReport);  // 前回クラッシュ情報があれば表示
+  printRtc();
 }
 
 // モニター（DTR）の接続を検出してバナーを出す
@@ -895,7 +1059,9 @@ void loop() {
   const uint32_t now = millis();
 
   serviceUsbReattach(now);
+  serviceRtc(now);
   servicePolling(now);
+  serviceSweep(now);
 
   if (g_ledOn && timeReached(now, g_ledOffAt)) {
     digitalWriteFast(PIN_LED, LOW);
@@ -1170,6 +1336,7 @@ static void testPrintBanner() {
                 (unsigned long)(CAN_BAUD / 1000), (unsigned long)millis());
   Serial.println(" (h でヘルプ)");
   if (CrashReport) Serial.print(CrashReport);
+  printRtc();
 }
 
 static void testPrintHelp() {
@@ -1183,12 +1350,16 @@ static void testPrintHelp() {
   Serial.println(" b      : バースト（各方向 500 フレームを最速で送信）");
   Serial.println(" v      : verbose ON/OFF（欠落やテスト以外の ID を表示）");
   Serial.println(" r      : カウンタリセット");
+  Serial.println(" t      : RTC time (JST + UTC Unix seconds)");
+  Serial.println(" T<UTC Unix seconds><Enter> : set RTC from PC");
   Serial.println();
 }
 
 static void testHandleSerial(uint32_t now) {
   while (Serial.available()) {
-    switch ((char)Serial.read()) {
+    const char c = (char)Serial.read();
+    if (handleRtcChar(c)) continue;
+    switch (c) {
       case 'h': case '?': testPrintHelp(); break;
       case 's': testReport(now); break;
       case 'a': g_testAutoReport = !g_testAutoReport;
@@ -1236,6 +1407,8 @@ void loop() {
   const uint32_t now = millis();
 
   serviceUsbReattach(now);
+
+  serviceRtc(now);
 
   if (g_burstActive) {
     testServiceBurst(now);
